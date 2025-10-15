@@ -1,0 +1,1119 @@
+# ppt
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>집중 및 휴식 타이머 (할 일 관리)</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class', // dark mode를 'class' 기반으로 설정
+        }
+    </script>
+    <script type="module">
+        // Firebase 및 API 키 설정 (캔버스 환경에서 자동 제공)
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+        const apiKey = ""; // API Key for Gemini is left blank as per instructions
+
+        // Firebase Import (query, where, getDocs 추가)
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, onSnapshot, collection, addDoc, updateDoc, deleteDoc, query, where, getDocs } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        
+        // Firestore 디버그 로깅 활성화
+        setLogLevel('Debug');
+
+        // 전역 변수
+        let app, db, auth;
+        let userId = null;
+        let timerInterval = null;
+        let remainingSeconds = 0;
+        let dailyTotalSeconds = 0;
+        let weeklyTotalSeconds = 0; // 주간 누적 시간 추가
+        let isPaused = false;
+        let isBreakTime = false;
+        let todosCache = [];
+        let isDarkMode = false; // 다크 모드 상태
+
+        // DOM 요소 참조 (타이머)
+        const currentTimerDisplay = document.getElementById('current-timer');
+        const dailyTotalDisplay = document.getElementById('daily-total');
+        const weeklyTotalDisplay = document.getElementById('weekly-total');
+        const timeInput = document.getElementById('time-input');
+        const startPauseButton = document.getElementById('start-pause-btn');
+        const resetButton = document.getElementById('reset-btn');
+        const quoteBox = document.getElementById('quote-box');
+        const quoteText = document.getElementById('quote-text');
+        const userIdDisplay = document.getElementById('user-id-display');
+        const timerStatusText = document.getElementById('timer-status-text');
+        const currentModeDescription = document.getElementById('current-mode-description');
+        const darkModeToggle = document.getElementById('dark-mode-toggle');
+
+
+        // DOM 요소 참조 (ToDo)
+        const todoInput = document.getElementById('todo-input');
+        const todoAddButton = document.getElementById('todo-add-btn');
+        const todoListContainer = document.getElementById('todo-list-container');
+
+        // DOM 요소 참조 (메시지 및 휴식 모달)
+        const messageBox = document.getElementById('message-box');
+        const messageText = document.getElementById('message-text');
+        const closeMessageButton = document.getElementById('close-message');
+        const breakInputModal = document.getElementById('break-input-modal');
+        const breakDurationInput = document.getElementById('break-duration-input');
+        const startBreakButton = document.getElementById('start-break-btn');
+        
+        // --- 유틸리티 함수 ---
+
+        /**
+         * @returns {string} 현재 날짜를 YYYY-MM-DD 형식으로 반환합니다.
+         */
+        const getTodayDate = () => {
+            const now = new Date();
+            const year = now.getFullYear();
+            const month = String(now.getMonth() + 1).padStart(2, '0');
+            const day = String(now.getDate()).padStart(2, '0');
+            return `${year}-${month}-${day}`;
+        };
+
+        /**
+         * 지난 N일의 날짜 배열을 YYYY-MM-DD 형식으로 반환합니다.
+         */
+        const getPastDates = (days) => {
+            const dates = [];
+            for (let i = 0; i < days; i++) {
+                const d = new Date();
+                d.setDate(d.getDate() - i);
+                const year = d.getFullYear();
+                const month = String(d.getMonth() + 1).padStart(2, '0');
+                const day = String(d.getDate()).padStart(2, '0');
+                dates.push(`${year}-${month}-${day}`);
+            }
+            return dates;
+        };
+
+        /**
+         * @param {number} totalSeconds - 초 단위 시간.
+         * @returns {string} HH:MM:SS 형식의 문자열.
+         */
+        const formatTime = (totalSeconds) => {
+            const hours = Math.floor(totalSeconds / 3600);
+            const minutes = Math.floor((totalSeconds % 3600) / 60);
+            const seconds = totalSeconds % 60;
+
+            const pad = (num) => String(num).padStart(2, '0');
+            return `${pad(hours)}:${pad(minutes)}:${pad(seconds)}`;
+        };
+
+        // --- 다크 모드 및 스타일 ---
+
+        /**
+         * 다크 모드를 토글하고 상태를 저장합니다.
+         */
+        const toggleDarkMode = () => {
+            isDarkMode = !isDarkMode;
+            if (isDarkMode) {
+                document.documentElement.classList.add('dark');
+                darkModeToggle.innerHTML = `
+                    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" class="w-5 h-5">
+                        <path d="M12 2.25a.75.75 0 0 1 .75.75v2.25a.75.75 0 0 1-1.5 0V3a.75.75 0 0 1 .75-.75ZM7.5 12.75a.75.75 0 0 0-.75.75v1.5a.75.75 0 0 0 1.5 0v-1.5a.75.75 0 0 0-.75-.75ZM15 12.75a.75.75 0 0 0-.75.75v1.5a.75.75 0 0 0 1.5 0v-1.5a.75.75 0 0 0-.75-.75ZM15 7.5a.75.75 0 0 0-.75.75v1.5a.75.75 0 0 0 1.5 0v-1.5a.75.75 0 0 0-.75-.75ZM7.5 7.5a.75.75 0 0 0-.75.75v1.5a.75.75 0 0 0 1.5 0v-1.5a.75.75 0 0 0-.75-.75ZM17.218 5.782a.75.75 0 0 0-1.06 1.06L17.218 5.782Zm-1.768 1.768a.75.75 0 0 0 1.06 1.06L15.45 8.59l-1.06-1.06ZM5.782 17.218a.75.75 0 0 0 1.06 1.06L5.782 17.218Zm1.768 1.768a.75.75 0 0 0 1.06 1.06L7.54 18.94l-1.06-1.06Zm10.606-10.606a.75.75 0 1 0 1.06-1.06L16.485 7.54l-1.06 1.06ZM8.59 15.45a.75.75 0 1 0-1.06 1.06L7.54 16.485l1.06-1.06ZM12 7.5a4.5 4.5 0 1 0 4.5 4.5.75.75 0 0 0-1.5 0A3 3 0 1 1 12 9a.75.75 0 0 0 0-1.5ZM3 12a.75.75 0 0 1 .75-.75H6a.75.75 0 0 1 0 1.5H3.75A.75.75 0 0 1 3 12ZM18 12a.75.75 0 0 1 .75-.75h2.25a.75.75 0 0 1 0 1.5H18.75A.75.75 0 0 1 18 12Z" />
+                    </svg>
+                    <span class="ml-1">라이트 모드</span>
+                `;
+            } else {
+                document.documentElement.classList.remove('dark');
+                darkModeToggle.innerHTML = `
+                    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" class="w-5 h-5">
+                        <path fill-rule="evenodd" d="M9.526 2.227c-3.32 1.355-5.617 4.512-5.617 8.188 0 4.558 3.06 8.36 7.252 9.473.16.042.324.062.488.062.193 0 .386-.027.575-.083 1.159-.356 2.067-1.401 2.067-2.738v-.392c0-1.337-1.048-2.382-2.067-2.738A5.998 5.998 0 0 1 12 6.551v-.646c0-1.287-1.01-2.34-2.227-2.678Z" clip-rule="evenodd" />
+                    </svg>
+                    <span class="ml-1">다크 모드</span>
+                `;
+            }
+            // localStorage.setItem('darkMode', isDarkMode); // 실제 환경에서는 localStorage로 상태 유지
+            updateDisplay();
+        };
+
+        const initializeDarkMode = () => {
+            // const storedMode = localStorage.getItem('darkMode');
+            // isDarkMode = storedMode === 'true'; 
+            // if (isDarkMode) document.documentElement.classList.add('dark');
+        };
+
+        /**
+         * 화면 표시를 업데이트합니다.
+         */
+        const updateDisplay = () => {
+            currentTimerDisplay.textContent = formatTime(remainingSeconds);
+            dailyTotalDisplay.textContent = formatTime(dailyTotalSeconds);
+            weeklyTotalDisplay.textContent = formatTime(weeklyTotalSeconds);
+            
+            // 타이머 상태 텍스트 업데이트
+            if (isBreakTime) {
+                timerStatusText.textContent = '휴식 시간';
+                timerStatusText.classList.replace('text-indigo-600', 'text-pink-600');
+                timerStatusText.classList.replace('dark:text-indigo-400', 'dark:text-pink-400');
+                currentModeDescription.textContent = '다음 집중을 위한 재충전 시간입니다.';
+            } else {
+                timerStatusText.textContent = '집중 시간';
+                timerStatusText.classList.replace('text-pink-600', 'text-indigo-600');
+                timerStatusText.classList.replace('dark:text-pink-400', 'dark:text-indigo-400');
+                currentModeDescription.textContent = '목표한 시간 동안 집중하여 학습을 시작하세요.';
+            }
+
+            // 버튼 텍스트 업데이트
+            if (timerInterval) {
+                startPauseButton.textContent = '일시 정지';
+                startPauseButton.classList.remove('bg-green-500', 'hover:bg-green-600');
+                startPauseButton.classList.add('bg-yellow-500', 'hover:bg-yellow-600');
+            } else if (isPaused) {
+                startPauseButton.textContent = '다시 시작';
+                startPauseButton.classList.remove('bg-yellow-500', 'hover:bg-yellow-600');
+                startPauseButton.classList.add('bg-green-500', 'hover:bg-green-600');
+            } else {
+                startPauseButton.textContent = isBreakTime ? '휴식 시작' : '시작';
+                startPauseButton.classList.remove('bg-yellow-500', 'hover:bg-yellow-600', 'bg-red-500', 'hover:bg-red-600');
+                startPauseButton.classList.add('bg-green-500', 'hover:bg-green-600');
+            }
+        };
+
+
+        // --- 타이머 및 기록 관련 함수 ---
+
+        /**
+         * 파이어스토어에서 오늘의 누적 시간을 실시간으로 구독합니다.
+         */
+        const subscribeDailyTotal = () => {
+            if (!db || !userId) return;
+
+            const today = getTodayDate();
+            const docRef = doc(db, `artifacts/${appId}/users/${userId}/dailyStudyTotals`, today);
+
+            onSnapshot(docRef, (docSnap) => {
+                if (docSnap.exists()) {
+                    dailyTotalSeconds = docSnap.data().totalSeconds || 0;
+                } else {
+                    dailyTotalSeconds = 0;
+                }
+                updateDisplay();
+            }, (error) => {
+                console.error("Error subscribing to daily total:", error);
+                showMessage('일일 기록을 불러오는 중 오류가 발생했습니다. (콘솔 확인)', 'error');
+            });
+        };
+
+        /**
+         * 지난 7일간의 기록을 가져와 주간 누적 시간을 업데이트합니다. (주간 통계 기능)
+         */
+        const subscribeWeeklyStats = async () => {
+            if (!db || !userId) return;
+
+            const collectionRef = collection(db, `artifacts/${appId}/users/${userId}/dailyStudyTotals`);
+            const past7Dates = getPastDates(7);
+            
+            // 지난 7일간의 문서 ID(날짜)를 기준으로 쿼리합니다.
+            // Firestore의 in 쿼리는 최대 10개까지 지원합니다.
+            const statsQuery = query(
+                collectionRef,
+                where('__name__', 'in', past7Dates)
+            );
+
+            // onSnapshot을 사용하여 실시간으로 주간 통계를 구독합니다.
+            onSnapshot(statsQuery, (snapshot) => {
+                let total = 0;
+                const statsMap = new Map(); // 각 날짜별 데이터를 저장
+                
+                snapshot.forEach(doc => {
+                    const data = doc.data();
+                    const dateId = doc.id;
+                    const seconds = data.totalSeconds || 0;
+                    total += seconds;
+                    statsMap.set(dateId, seconds);
+                });
+                
+                weeklyTotalSeconds = total;
+                renderWeeklyStats(past7Dates, statsMap); // 통계 시각화 업데이트
+                updateDisplay();
+            }, (error) => {
+                console.error("Error subscribing to weekly stats:", error);
+            });
+        };
+
+        /**
+         * 주간 통계를 텍스트로 렌더링합니다.
+         */
+        const renderWeeklyStats = (dates, statsMap) => {
+            const statsContainer = document.getElementById('weekly-stats-list');
+            statsContainer.innerHTML = '';
+            
+            // 오늘부터 과거로 순회하며 리스트를 생성합니다.
+            dates.forEach((date) => {
+                const seconds = statsMap.get(date) || 0;
+                const time = formatTime(seconds);
+                const isToday = date === getTodayDate();
+                
+                const itemClass = isToday 
+                    ? 'font-bold text-indigo-700 dark:text-indigo-300' 
+                    : 'text-gray-600 dark:text-gray-300';
+                
+                const item = document.createElement('li');
+                item.className = `flex justify-between items-center py-1 text-sm ${itemClass}`;
+                item.innerHTML = `
+                    <span class="truncate">${date} ${isToday ? '(오늘)' : ''}</span>
+                    <span class="font-mono text-right">${time}</span>
+                `;
+                statsContainer.appendChild(item);
+            });
+        };
+        
+        /**
+         * 오늘의 누적 공부 시간을 파이어스토어에 저장합니다.
+         */
+        const saveDailyTotal = async (newTotalSeconds) => {
+            if (!db || !userId) return;
+            const today = getTodayDate();
+            const docRef = doc(db, `artifacts/${appId}/users/${userId}/dailyStudyTotals`, today);
+            
+            try {
+                // totalSeconds를 정확히 저장
+                await setDoc(docRef, { totalSeconds: newTotalSeconds, lastUpdated: new Date().toISOString() }, { merge: true });
+            } catch (error) {
+                console.error("Error saving daily total:", error);
+            }
+        };
+
+        /**
+         * Gemini API를 호출하여 동기 부여 문구를 가져옵니다.
+         */
+        const fetchQuote = async () => {
+            // 기존 fetchQuote 함수는 변경 없음 (생략)
+            quoteText.textContent = '... 동기 부여 문구를 가져오는 중 ...';
+            quoteBox.classList.remove('hidden');
+
+            const systemPrompt = "You are a helpful and motivational assistant. Your task is to provide a single, short, and encouraging study quote in Korean. Do not include any prefixes or suffixes, just the quote.";
+            const userQuery = "집중 공부 시작을 위한 동기 부여 문구를 한 문장으로 생성해줘.";
+            
+            const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-05-20:generateContent?key=${apiKey}`;
+
+            const payload = {
+                contents: [{ parts: [{ text: userQuery }] }],
+                systemInstruction: {
+                    parts: [{ text: systemPrompt }]
+                },
+                config: {
+                    temperature: 0.8
+                }
+            };
+
+            const maxRetries = 3;
+            for (let i = 0; i < maxRetries; i++) {
+                try {
+                    const response = await fetch(apiUrl, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload)
+                    });
+
+                    if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+
+                    const result = await response.json();
+                    const text = result.candidates?.[0]?.content?.parts?.[0]?.text || '오늘도 목표를 향해 나아가세요!';
+                    quoteText.textContent = text.trim();
+                    return;
+
+                } catch (error) {
+                    if (i === maxRetries - 1) quoteText.textContent = '오늘도 목표를 향해 나아가세요!';
+                    else await new Promise(resolve => setTimeout(resolve, Math.pow(2, i) * 1000));
+                }
+            }
+        };
+
+        /**
+         * 타이머 카운트다운 로직을 실행합니다.
+         */
+        const startCountdown = () => {
+            // ... 기존 startCountdown 로직 유지 ...
+            if (timerInterval) clearInterval(timerInterval);
+            
+            const isStartingBreak = isBreakTime;
+            const durationMinutes = isStartingBreak 
+                ? parseInt(breakDurationInput.value, 10) || 5 
+                : parseInt(timeInput.value, 10);
+            const initialSeconds = remainingSeconds > 0 ? remainingSeconds : durationMinutes * 60;
+            
+            if (initialSeconds <= 0) {
+                 showMessage(isStartingBreak ? '휴식 시간(분)을 입력해주세요.' : '유효한 공부 시간(분)을 입력해주세요.', 'error');
+                 handleReset(true);
+                 return;
+            }
+            
+            remainingSeconds = initialSeconds;
+
+            timerInterval = setInterval(() => {
+                if (remainingSeconds > 0) {
+                    remainingSeconds--;
+                    updateDisplay();
+                } else {
+                    // 타이머 종료
+                    clearInterval(timerInterval);
+                    timerInterval = null;
+                    isPaused = false;
+                    
+                    const secondsStudiedOrBreak = durationMinutes * 60;
+
+                    if (!isStartingBreak) {
+                        // 공부 완료
+                        // 잔여 시간(remainingSeconds)이 0이 되면, 최초 설정한 시간(durationMinutes * 60)만큼 기록합니다.
+                        const newTotal = dailyTotalSeconds + secondsStudiedOrBreak;
+                        saveDailyTotal(newTotal);
+                        
+                        sendNotification("🎉 공부 시간 종료!", `${durationMinutes}분 집중 완료! 잠시 휴식할 시간입니다.`);
+                        showMessage(`🎉 ${durationMinutes}분 집중 완료! 이제 휴식 시간을 설정하세요.`, 'success');
+                        quoteBox.classList.add('hidden');
+                        
+                        promptForBreak();
+                    } else {
+                        // 휴식 완료
+                        sendNotification("🔔 휴식 시간 종료!", "다시 집중할 준비가 되셨나요? 💪");
+                        showMessage(`🔔 ${durationMinutes}분 휴식 종료! 다시 공부를 시작하세요.`, 'info');
+                        
+                        isBreakTime = false;
+                        handleReset(false); 
+                    }
+                    
+                    updateDisplay();
+                }
+            }, 1000);
+        };
+        
+        // ... handleStartPause, promptForBreak, startBreakTimer, handleReset 함수는 변경 없음 ...
+        const handleStartPause = async () => {
+            if (timerInterval) {
+                clearInterval(timerInterval);
+                timerInterval = null;
+                isPaused = true;
+                showMessage(isBreakTime ? '휴식 타이머 일시 정지' : '공부 타이머 일시 정지', 'info');
+                updateDisplay();
+                return;
+            }
+
+            if (isPaused) {
+                isPaused = false;
+                startCountdown();
+                showMessage(isBreakTime ? '휴식 타이머 재개' : '공부 타이머 재개', 'success');
+                updateDisplay();
+                return;
+            }
+            
+            if (!isBreakTime) {
+                const minutes = parseInt(timeInput.value, 10);
+                if (isNaN(minutes) || minutes <= 0) {
+                    showMessage('유효한 공부 시간(분)을 입력해주세요.', 'error');
+                    return;
+                }
+                await fetchQuote();
+            }
+
+            startCountdown();
+        };
+
+        const promptForBreak = () => {
+            breakDurationInput.value = 5;
+            breakInputModal.classList.remove('hidden', 'opacity-0');
+            breakInputModal.classList.add('opacity-100');
+        };
+        
+        const startBreakTimer = () => {
+            const minutes = parseInt(breakDurationInput.value, 10);
+            if (isNaN(minutes) || minutes <= 0) {
+                showMessage('유효한 휴식 시간(분)을 입력해주세요.', 'error');
+                return;
+            }
+            
+            isBreakTime = true;
+            isPaused = false;
+            remainingSeconds = minutes * 60;
+            breakInputModal.classList.add('hidden', 'opacity-0');
+            
+            updateDisplay();
+            startCountdown();
+        };
+
+        const handleReset = (fullReset = true) => {
+            if (timerInterval) {
+                clearInterval(timerInterval);
+                timerInterval = null;
+            }
+            isPaused = false;
+            remainingSeconds = 0;
+            
+            if (fullReset) {
+                timeInput.value = '25';
+                isBreakTime = false;
+                showMessage('타이머가 완전히 초기화되었습니다.', 'info');
+                quoteBox.classList.add('hidden');
+            }
+
+            updateDisplay();
+        };
+        
+        // --- ToDo 리스트 (DnD, 수정, 우선순위 포함) 관련 함수 ---
+        
+        let draggedItem = null;
+
+        // ... 기존 DnD 로직 (handleDragStart, handleDragOver, handleDragLeave, handleDrop, handleDragEnd)은 변경 없음 ...
+        const handleDragStart = (e) => {
+            draggedItem = e.currentTarget;
+            e.currentTarget.classList.add('opacity-50', 'border-dashed', 'border-indigo-500');
+            e.dataTransfer.effectAllowed = 'move';
+        };
+
+        const handleDragOver = (e) => {
+            e.preventDefault();
+            e.dataTransfer.dropEffect = 'move';
+            const target = e.currentTarget;
+            if (target && target !== draggedItem) {
+                const bounding = target.getBoundingClientRect();
+                const offset = bounding.y + (bounding.height / 2);
+                
+                dropTarget.style.borderTop = 'none';
+                dropTarget.style.borderBottom = 'none';
+
+                if (e.clientY < offset) {
+                    target.style.borderTop = '2px solid #6366f1';
+                } else {
+                    target.style.borderBottom = '2px solid #6366f1';
+                }
+            }
+        };
+
+        const handleDragLeave = (e) => {
+            e.currentTarget.style.borderTop = 'none';
+            e.currentTarget.style.borderBottom = 'none';
+        };
+
+        const handleDrop = (e) => {
+            e.preventDefault();
+            const dropTarget = e.currentTarget;
+            
+            dropTarget.style.borderTop = 'none';
+            dropTarget.style.borderBottom = 'none';
+
+            if (draggedItem === dropTarget) {
+                return;
+            }
+
+            const targetId = dropTarget.dataset.id;
+            const draggedId = draggedItem.dataset.id;
+            
+            const dropIndex = todosCache.findIndex(t => t.id === targetId);
+            const dragIndex = todosCache.findIndex(t => t.id === draggedId);
+            
+            if (dropIndex === -1 || dragIndex === -1) {
+                handleDragEnd();
+                return;
+            }
+            
+            const [removed] = todosCache.splice(dragIndex, 1);
+            
+            const bounding = dropTarget.getBoundingClientRect();
+            const offset = bounding.y + (bounding.height / 2);
+
+            if (e.clientY < offset) {
+                todosCache.splice(dropIndex, 0, removed);
+            } else {
+                todosCache.splice(dropIndex + 1, 0, removed);
+            }
+
+            updateTodoOrder();
+
+            handleDragEnd();
+        };
+
+        const handleDragEnd = () => {
+            draggedItem?.classList.remove('opacity-50', 'border-dashed', 'border-indigo-500');
+            draggedItem = null;
+            document.querySelectorAll('.todo-item').forEach(item => {
+                item.style.borderTop = 'none';
+                item.style.borderBottom = 'none';
+            });
+        };
+
+        /**
+         * 할 일 우선순위에 따른 Tailwind CSS 클래스를 반환합니다.
+         */
+        const getPriorityClasses = (priority) => {
+            switch(priority) {
+                case 'High':
+                    return 'bg-red-200 text-red-800 dark:bg-red-800 dark:text-red-100';
+                case 'Medium':
+                    return 'bg-yellow-200 text-yellow-800 dark:bg-yellow-800 dark:text-yellow-100';
+                case 'Low':
+                    return 'bg-green-200 text-green-800 dark:bg-green-800 dark:text-green-100';
+                default:
+                    return 'bg-gray-200 text-gray-800 dark:bg-gray-700 dark:text-gray-300';
+            }
+        };
+        
+        /**
+         * 할 일 목록을 화면에 렌더링합니다. (수정, 우선순위 추가)
+         */
+        const renderTodos = (todos) => {
+            todoListContainer.innerHTML = ''; 
+
+            if (todos.length === 0) {
+                todoListContainer.innerHTML = '<p class="text-gray-500 dark:text-gray-400 text-center py-4 text-sm italic">오늘 할 일을 추가해보세요!</p>';
+                return;
+            }
+            
+            todos.forEach(todo => {
+                const isCompleted = todo.completed;
+                const completedClass = isCompleted 
+                    ? 'opacity-60 line-through text-gray-500 bg-gray-50 dark:bg-gray-800 dark:text-gray-500' 
+                    : 'bg-white dark:bg-gray-700 hover:bg-indigo-50 dark:hover:bg-gray-600';
+                const defaultClass = 'border-gray-200 dark:border-gray-600';
+                const priorityClasses = getPriorityClasses(todo.priority);
+                
+                const item = document.createElement('div');
+                item.className = `todo-item flex items-center justify-between p-3 border-b rounded-xl shadow-sm mb-2 transition-all duration-200 cursor-move ${completedClass} ${defaultClass}`;
+                item.setAttribute('draggable', true);
+                item.dataset.id = todo.id;
+                item.dataset.order = todo.order;
+                
+                item.innerHTML = `
+                    <div class="flex items-start flex-1 min-w-0 pr-4">
+                        <!-- 드래그 핸들 -->
+                        <span class="mr-3 mt-1 text-gray-400 cursor-move hover:text-indigo-500 dark:hover:text-indigo-300" aria-label="순서 변경">
+                            <svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                                <path stroke-linecap="round" stroke-linejoin="round" d="M4 6h16M4 12h16m-7 6h7" />
+                            </svg>
+                        </span>
+                        
+                        <input type="checkbox" data-id="${todo.id}" ${isCompleted ? 'checked' : ''} 
+                               class="form-checkbox mt-1 h-5 w-5 text-indigo-600 rounded border-gray-300 dark:border-gray-500 dark:bg-gray-800 focus:ring-indigo-500 cursor-pointer">
+                        
+                        <div class="ml-3 flex flex-col flex-1 min-w-0">
+                            <!-- 할 일 텍스트 -->
+                            <span id="text-${todo.id}" class="todo-text text-base font-medium break-words w-full min-w-0 pr-2 cursor-pointer">${todo.text}</span>
+                            
+                            <!-- 우선순위 태그 -->
+                            <span class="inline-block mt-1 px-2 py-0.5 text-xs font-semibold rounded-full ${priorityClasses}">
+                                ${todo.priority || 'Low'}
+                            </span>
+                        </div>
+                    </div>
+                    
+                    <!-- 우측 버튼 그룹 -->
+                    <div class="flex items-center space-x-1">
+                        <!-- 수정 버튼 -->
+                        <button data-id="${todo.id}" class="edit-btn p-2 rounded-full text-indigo-500 hover:bg-indigo-100 dark:hover:bg-gray-600 transition duration-150" aria-label="할 일 수정">
+                            <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                                <path stroke-linecap="round" stroke-linejoin="round" d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z" />
+                            </svg>
+                        </button>
+                        
+                        <!-- 삭제 버튼 -->
+                        <button data-id="${todo.id}" class="delete-btn p-2 rounded-full text-red-500 hover:bg-red-100 dark:hover:bg-gray-600 transition duration-150" aria-label="할 일 삭제">
+                            <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                                <path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                            </svg>
+                        </button>
+                    </div>
+                `;
+                
+                // DnD 및 이벤트 리스너 추가
+                item.addEventListener('dragstart', handleDragStart);
+                item.addEventListener('dragover', handleDragOver);
+                item.addEventListener('dragleave', handleDragLeave);
+                item.addEventListener('drop', handleDrop);
+                item.addEventListener('dragend', handleDragEnd);
+
+                // 체크박스/완료 상태 토글
+                item.querySelector('input[type="checkbox"]').addEventListener('change', (e) => {
+                    toggleComplete(e.target.dataset.id, isCompleted); 
+                });
+                // 삭제
+                item.querySelector('.delete-btn').addEventListener('click', (e) => {
+                    deleteTodo(e.currentTarget.dataset.id);
+                });
+                // 수정 모드 진입
+                item.querySelector('.edit-btn').addEventListener('click', () => {
+                    enterEditMode(todo);
+                });
+                // 텍스트 클릭 시 수정 모드 진입
+                item.querySelector('.todo-text').addEventListener('click', () => {
+                    if (!isCompleted) enterEditMode(todo);
+                });
+
+                todoListContainer.appendChild(item);
+            });
+        };
+
+        /**
+         * 할 일 수정 모드에 진입합니다.
+         */
+        const enterEditMode = (todo) => {
+            const todoItem = document.querySelector(`.todo-item[data-id="${todo.id}"]`);
+            if (!todoItem) return;
+
+            const textSpan = todoItem.querySelector('.todo-text');
+            const prioritySpan = todoItem.querySelector('.inline-block');
+            const buttonsDiv = todoItem.querySelector('.flex.items-center.space-x-1');
+
+            // 1. 텍스트를 입력 필드로 변경
+            const input = document.createElement('input');
+            input.type = 'text';
+            input.value = todo.text;
+            input.className = 'w-full px-2 py-1 border border-indigo-400 rounded-md focus:outline-none dark:bg-gray-800 dark:text-white';
+            
+            textSpan.replaceWith(input);
+
+            // 2. 우선순위를 드롭다운으로 변경
+            const select = document.createElement('select');
+            select.className = 'mt-1 px-2 py-0.5 text-xs font-semibold rounded-full border border-gray-300 dark:border-gray-500 dark:bg-gray-800 dark:text-white';
+            ['High', 'Medium', 'Low'].forEach(p => {
+                const option = document.createElement('option');
+                option.value = p;
+                option.textContent = p;
+                if (p === todo.priority) option.selected = true;
+                select.appendChild(option);
+            });
+            prioritySpan.replaceWith(select);
+
+            // 3. 버튼을 저장/취소로 변경
+            buttonsDiv.innerHTML = `
+                <button data-id="${todo.id}" class="save-edit-btn p-2 rounded-full text-green-500 hover:bg-green-100 dark:hover:bg-gray-600 transition duration-150" aria-label="저장">
+                    <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7" />
+                    </svg>
+                </button>
+                <button data-id="${todo.id}" class="cancel-edit-btn p-2 rounded-full text-gray-500 hover:bg-gray-100 dark:hover:bg-gray-600 transition duration-150" aria-label="취소">
+                    <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
+                    </svg>
+                </button>
+            `;
+
+            // 이벤트 리스너 연결
+            todoItem.querySelector('.save-edit-btn').addEventListener('click', () => {
+                updateTodo(todo.id, input.value, select.value);
+            });
+            todoItem.querySelector('.cancel-edit-btn').addEventListener('click', () => {
+                subscribeTodos(); // 단순히 재렌더링하여 취소
+            });
+            input.addEventListener('keypress', (e) => {
+                if (e.key === 'Enter') {
+                    updateTodo(todo.id, input.value, select.value);
+                }
+            });
+
+            input.focus();
+        };
+
+        /**
+         * 할 일 텍스트 및 우선순위를 업데이트합니다.
+         */
+        const updateTodo = async (docId, newText, newPriority) => {
+            if (!db || !userId || !newText.trim()) {
+                showMessage('내용이 비어있으면 저장할 수 없습니다.', 'error');
+                return;
+            }
+
+            const docRef = doc(db, `artifacts/${appId}/users/${userId}/todos`, docId);
+            
+            try {
+                await updateDoc(docRef, {
+                    text: newText.trim(),
+                    priority: newPriority
+                });
+            } catch (error) {
+                console.error("Error updating todo:", error);
+                showMessage('할 일 수정 중 오류가 발생했습니다. (콘솔 확인)', 'error');
+            }
+        };
+
+        /**
+         * 할 일 우선순위에 따른 정렬 순서를 반환합니다.
+         */
+        const prioritySortValue = (priority) => {
+            switch(priority) {
+                case 'High': return 3;
+                case 'Medium': return 2;
+                case 'Low': return 1;
+                default: return 0;
+            }
+        };
+
+        /**
+         * 새로운 할 일을 파이어스토어에 추가합니다.
+         */
+        const addTodo = async (text) => {
+            if (!db || !userId || !text.trim()) return;
+            
+            const todosCollectionRef = collection(db, `artifacts/${appId}/users/${userId}/todos`);
+            
+            try {
+                // 새로운 항목은 목록 맨 아래 (가장 큰 order 값)에 기본 우선순위로 추가
+                const newOrder = todosCache.length > 0 ? todosCache[todosCache.length - 1].order + 1 : 0;
+
+                await addDoc(todosCollectionRef, {
+                    text: text.trim(),
+                    completed: false,
+                    createdAt: new Date(),
+                    order: newOrder,
+                    priority: 'Medium' // 기본 우선순위
+                });
+                todoInput.value = ''; 
+            } catch (error) {
+                console.error("Error adding todo:", error);
+                showMessage('할 일 추가 중 오류가 발생했습니다. (콘솔 확인)', 'error');
+            }
+        };
+
+        /**
+         * 할 일 추가 버튼/Enter 키 핸들러
+         */
+        const handleAddTodo = () => {
+            const text = todoInput.value.trim();
+            if (text) {
+                addTodo(text);
+            } else {
+                showMessage('할 일 내용을 입력해주세요.', 'info');
+            }
+        };
+        
+        /**
+         * 투두 리스트를 실시간으로 구독하고 렌더링합니다.
+         */
+        const subscribeTodos = () => {
+            if (!db || !userId) return;
+
+            const todosCollectionRef = collection(db, `artifacts/${appId}/users/${userId}/todos`);
+
+            onSnapshot(todosCollectionRef, (snapshot) => {
+                const todos = [];
+                snapshot.forEach(doc => {
+                    todos.push({ id: doc.id, ...doc.data() });
+                });
+                
+                // 1. 'completed'가 false인 항목을 먼저 정렬합니다.
+                const uncompleted = todos.filter(t => !t.completed);
+                const completed = todos.filter(t => t.completed);
+
+                // 2. 미완료 항목은 'order' 값으로 정렬합니다. (DnD를 위해)
+                uncompleted.sort((a, b) => (a.order || a.createdAt?.toMillis() || 0) - (b.order || b.createdAt?.toMillis() || 0));
+
+                // 3. 완료 항목은 완료 시간이나 생성 시간 역순으로 정렬합니다. (최근 완료된 항목이 위로)
+                completed.sort((a, b) => (b.createdAt?.toMillis() || 0) - (a.createdAt?.toMillis() || 0));
+                
+                todosCache = [...uncompleted, ...completed];
+                renderTodos(todosCache);
+            }, (error) => {
+                console.error("Error subscribing to todos:", error);
+                showMessage('할 일 목록을 불러오는 중 오류가 발생했습니다. (콘솔 확인)', 'error');
+            });
+        };
+
+        /**
+         * 현재 캐시된 목록 순서대로 Firestore의 'order' 필드를 업데이트합니다.
+         */
+        const updateTodoOrder = async () => {
+            if (!db || !userId) return;
+
+            // 미완료 항목만 순서를 업데이트합니다.
+            const uncompletedTodos = todosCache.filter(t => !t.completed);
+
+            for (let i = 0; i < uncompletedTodos.length; i++) {
+                const todo = uncompletedTodos[i];
+                const docRef = doc(db, `artifacts/${appId}/users/${userId}/todos`, todo.id);
+                try {
+                    await updateDoc(docRef, { order: i });
+                } catch (error) {
+                    console.error("Error updating order:", todo.id, error);
+                }
+            }
+        };
+
+        const deleteTodo = async (docId) => {
+            // ... 기존 deleteTodo 함수는 변경 없음 ...
+            if (!db || !userId) return;
+            
+            const docRef = doc(db, `artifacts/${appId}/users/${userId}/todos`, docId);
+            
+            try {
+                await deleteDoc(docRef);
+            } catch (error) {
+                console.error("Error deleting todo:", error);
+                showMessage('할 일 삭제 중 오류가 발생했습니다. (콘솔 확인)', 'error');
+            }
+        };
+
+        const toggleComplete = async (docId, currentStatus) => {
+            // ... 기존 toggleComplete 함수는 변경 없음 ...
+            if (!db || !userId) return;
+            
+            const docRef = doc(db, `artifacts/${appId}/users/${userId}/todos`, docId);
+            
+            try {
+                await updateDoc(docRef, {
+                    completed: !currentStatus
+                });
+            } catch (error) {
+                console.error("Error toggling todo status:", error);
+                showMessage('상태 변경 중 오류가 발생했습니다. (콘솔 확인)', 'error');
+            }
+        };
+
+        // --- Firebase 초기화 ---
+
+        /**
+         * Firebase를 초기화하고 사용자 인증을 처리합니다.
+         */
+        const setupFirebase = async () => {
+            // ... 기존 setupFirebase 로직 유지 ...
+            
+            try {
+                if (Object.keys(firebaseConfig).length === 0) {
+                    console.error("Firebase config is missing.");
+                    return;
+                }
+                app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+
+                const authPromise = initialAuthToken 
+                    ? signInWithCustomToken(auth, initialAuthToken)
+                    : signInAnonymously(auth);
+                
+                await authPromise;
+                
+                userId = auth.currentUser?.uid || 'anonymous-user';
+                userIdDisplay.textContent = `User ID: ${userId}`;
+                
+                subscribeDailyTotal();    // 일일 기록 구독 시작
+                subscribeWeeklyStats();   // 주간 통계 구독 시작 (신규)
+                subscribeTodos();         // 할 일 목록 구독 시작
+
+            } catch (error) {
+                console.error("Firebase authentication/initialization error:", error);
+                showMessage('데이터베이스 연결/인증 오류가 발생했습니다. (콘솔 확인)', 'error');
+            }
+        };
+
+        // 이벤트 리스너 연결
+        startPauseButton.addEventListener('click', handleStartPause);
+        resetButton.addEventListener('click', () => handleReset(true));
+        todoAddButton.addEventListener('click', handleAddTodo);
+        todoInput.addEventListener('keypress', (e) => {
+            if (e.key === 'Enter') {
+                handleAddTodo();
+            }
+        });
+        startBreakButton.addEventListener('click', startBreakTimer);
+        darkModeToggle.addEventListener('click', toggleDarkMode); // 다크 모드 토글 연결
+
+        // 초기화
+        window.onload = () => {
+            initializeDarkMode();
+            setupFirebase();
+            updateDisplay();
+        };
+    </script>
+    <style>
+        .container {
+            max-width: 1100px;
+            display: flex;
+            gap: 2rem;
+        }
+        .timer-section {
+            flex: 1;
+            min-width: 350px;
+        }
+        .todo-section {
+            flex: 1.5;
+            min-width: 450px;
+        }
+        .timer-text {
+            font-family: 'Inter', sans-serif;
+            font-size: 3rem;
+            line-height: 1;
+            font-weight: 700;
+        }
+        .todo-item {
+            cursor: grab;
+        }
+        .todo-item:active {
+            cursor: grabbing;
+        }
+        /* 다크 모드 기본 설정 */
+        .dark body {
+            background-color: #1f2937; /* Gray-800 */
+        }
+        .dark .container {
+            background-color: #374151; /* Gray-700 */
+            border-color: #4b5563; /* Gray-600 */
+            color: #d1d5db; /* Gray-300 */
+        }
+        .dark .timer-text {
+            color: #f3f4f6;
+        }
+        .dark #daily-total, .dark #weekly-total {
+            color: #a5b4fc; /* Indigo-300 */
+        }
+        .dark #current-timer {
+            background-color: #1f2937;
+            color: #f3f4f6;
+        }
+        .dark input:not([type="checkbox"]), .dark select {
+            background-color: #1f2937;
+            border-color: #4b5563;
+            color: #f3f4f6;
+        }
+        .dark .bg-indigo-50 { background-color: #4338ca50; }
+        .dark .bg-yellow-50 { background-color: #92400e; }
+        .dark .text-yellow-800 { color: #fcd34d; }
+
+        @media (max-width: 1024px) { 
+            .container {
+                flex-direction: column;
+                gap: 2rem;
+            }
+            .timer-section, .todo-section {
+                min-width: 100%;
+            }
+        }
+        @media (max-width: 768px) { 
+            .timer-text {
+                font-size: 2.5rem;
+            }
+        }
+    </style>
+</head>
+<body class="bg-gray-50 min-h-screen p-4 sm:p-8 flex justify-center items-start transition-colors duration-300">
+
+    <!-- 메인 컨테이너 -->
+    <div class="container w-full bg-white shadow-2xl rounded-2xl p-6 sm:p-10 mt-10 border border-gray-100 transition-colors duration-300">
+        
+        <!-- 왼쪽 섹션: 타이머 및 기록 -->
+        <div class="timer-section">
+            <div class="flex justify-between items-center mb-6 border-b pb-3">
+                <h1 class="text-3xl font-bold text-indigo-700 dark:text-indigo-400 text-center md:text-left">집중 및 휴식 타이머</h1>
+                <!-- 다크 모드 토글 버튼 (Feature 4) -->
+                <button id="dark-mode-toggle" class="flex items-center text-sm font-medium p-2 rounded-full text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-600 transition duration-150" aria-label="다크 모드 토글">
+                    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" class="w-5 h-5">
+                        <path fill-rule="evenodd" d="M9.526 2.227c-3.32 1.355-5.617 4.512-5.617 8.188 0 4.558 3.06 8.36 7.252 9.473.16.042.324.062.488.062.193 0 .386-.027.575-.083 1.159-.356 2.067-1.401 2.067-2.738v-.392c0-1.337-1.048-2.382-2.067-2.738A5.998 5.998 0 0 1 12 6.551v-.646c0-1.287-1.01-2.34-2.227-2.678Z" clip-rule="evenodd" />
+                    </svg>
+                    <span class="ml-1">다크 모드</span>
+                </button>
+            </div>
+            <p id="user-id-display" class="text-xs text-center text-gray-400 dark:text-gray-500 mb-6 truncate"></p>
+
+            <!-- 오늘의 누적 시간 -->
+            <div class="bg-indigo-50 dark:bg-indigo-900/50 border-l-4 border-indigo-500 rounded-lg p-4 mb-6 shadow-inner">
+                <p class="text-sm font-semibold text-indigo-600 dark:text-indigo-400 mb-1">오늘의 누적 공부 시간</p>
+                <p id="daily-total" class="text-3xl font-extrabold text-indigo-700 dark:text-indigo-300 timer-text">00:00:00</p>
+                <p class="text-xs text-gray-500 dark:text-gray-400 mt-2">공부 완료 시 자동 저장</p>
+            </div>
+
+            <!-- 주간 통계 (Feature 2) -->
+            <div class="bg-gray-100 dark:bg-gray-800 border rounded-lg p-4 mb-6 shadow-sm">
+                <div class="flex justify-between items-center mb-2">
+                    <p class="text-sm font-semibold text-gray-700 dark:text-gray-300">최근 7일 누적 시간</p>
+                    <p id="weekly-total" class="text-xl font-extrabold text-indigo-600 dark:text-indigo-400">00:00:00</p>
+                </div>
+                <ul id="weekly-stats-list" class="list-none border-t border-gray-300 dark:border-gray-600 pt-2">
+                    <!-- JS로 채워짐 -->
+                </ul>
+            </div>
+            
+            <!-- 동기 부여 문구 (API 호출 결과) -->
+            <div id="quote-box" class="hidden bg-yellow-50 dark:bg-yellow-900 border-l-4 border-yellow-500 dark:border-yellow-700 rounded-lg p-4 mb-6 shadow-md transition-all duration-300">
+                <p class="text-xs font-semibold text-yellow-700 dark:text-yellow-300 mb-1">✨ 오늘의 동기 부여</p>
+                <p id="quote-text" class="text-md text-yellow-800 dark:text-yellow-200 italic font-medium"></p>
+            </div>
+            
+            <!-- 현재 타이머 상태 (단순 모드 표시) -->
+            <div class="mb-6">
+                <div class="flex flex-col items-center justify-center space-x-2 mb-2">
+                    <span id="timer-status-text" class="text-2xl font-bold text-indigo-600 dark:text-indigo-400">대기 중</span>
+                    <p id="current-mode-description" class="text-sm text-center text-gray-500 dark:text-gray-400 mt-1">타이머를 시작하여 집중 시간을 기록하세요.</p>
+                </div>
+            </div>
+
+            <!-- 현재 타이머 디스플레이 -->
+            <div class="flex flex-col items-center justify-center space-y-3 mb-6">
+                <p class="text-lg font-semibold text-gray-600 dark:text-gray-300">남은 시간</p>
+                <div id="current-timer" class="timer-text text-gray-900 dark:text-gray-100 bg-gray-100 dark:bg-gray-900 p-4 rounded-xl w-full text-center tracking-wider shadow-inner transition-colors duration-300">
+                    00:00:00
+                </div>
+            </div>
+
+            <!-- 시간 입력 (공부 전용) -->
+            <div class="mb-6">
+                <label for="time-input" class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">집중할 시간 (분)</label>
+                <input type="number" id="time-input" placeholder="예: 25 (분)" value="25" min="1" class="w-full px-4 py-3 border border-gray-300 dark:border-gray-600 dark:bg-gray-800 dark:text-white rounded-lg focus:ring-indigo-500 focus:border-indigo-500 shadow-sm text-lg" />
+            </div>
+
+            <!-- 타이머 컨트롤 버튼 -->
+            <div class="flex space-x-4">
+                <button id="start-pause-btn" class="flex-1 px-6 py-3 text-white font-semibold rounded-xl transition duration-200 shadow-md bg-green-500 hover:bg-green-600 focus:outline-none focus:ring-4 focus:ring-green-300" onclick="this.blur()">
+                    시작
+                </button>
+                <button id="reset-btn" class="w-1/3 px-6 py-3 text-gray-700 dark:text-gray-300 bg-gray-200 dark:bg-gray-600 font-semibold rounded-xl transition duration-200 shadow-md hover:bg-gray-300 dark:hover:bg-gray-500 focus:outline-none focus:ring-4 focus:ring-gray-300" onclick="this.blur()">
+                    초기화
+                </button>
+            </div>
+        </div>
+
+        <!-- 오른쪽 섹션: ToDo 리스트 -->
+        <div class="todo-section pt-0 md:pt-4">
+            <h2 class="text-2xl font-bold text-gray-700 dark:text-gray-300 mb-6 border-b pb-3 text-center md:text-left">오늘의 할 일 (수정, 우선순위, DnD 가능)</h2>
+            
+            <!-- 할 일 입력 영역 -->
+            <div class="flex mb-6">
+                <input type="text" id="todo-input" placeholder="새로운 할 일을 입력하세요" class="flex-1 px-4 py-3 border border-gray-300 dark:border-gray-600 dark:bg-gray-800 dark:text-white rounded-l-lg focus:ring-indigo-500 focus:border-indigo-500 shadow-sm text-base" />
+                <button id="todo-add-btn" class="px-6 py-3 bg-indigo-600 text-white font-semibold rounded-r-lg shadow-md hover:bg-indigo-700 transition duration-150 focus:outline-none focus:ring-4 focus:ring-indigo-300" onclick="this.blur()">
+                    추가
+                </button>
+            </div>
+
+            <!-- 할 일 목록 출력 영역 -->
+            <div id="todo-list-container" class="space-y-2 max-h-[600px] overflow-y-auto pr-2">
+                <p class="text-gray-500 dark:text-gray-400 text-center py-4 text-sm italic">로딩 중...</p>
+            </div>
+        </div>
+    </div>
+
+    <!-- 커스텀 메시지 모달 (Alert 대체) -->
+    <div id="message-box" class="fixed inset-0 z-50 flex items-center justify-center p-4 transition-opacity duration-300 hidden opacity-0" style="backdrop-filter: blur(5px);">
+        <div class="bg-white dark:bg-gray-700 rounded-xl shadow-2xl p-6 w-full max-w-sm transform transition-all scale-100 border border-gray-200 dark:border-gray-600">
+            <p id="message-text" class="text-lg font-medium text-center text-gray-900 dark:text-gray-200"></p>
+            <div class="flex justify-center mt-6">
+                <button id="close-message" class="px-5 py-2 bg-indigo-600 text-white font-semibold rounded-lg shadow-md hover:bg-indigo-700 transition duration-150 focus:outline-none focus:ring-4 focus:ring-indigo-300">
+                    확인
+                </button>
+            </div>
+        </div>
+    </div>
+    
+    <!-- 휴식 시간 입력 모달 -->
+    <div id="break-input-modal" class="fixed inset-0 z-50 flex items-center justify-center p-4 transition-opacity duration-300 hidden opacity-0" style="backdrop-filter: blur(8px);">
+        <div class="bg-white dark:bg-gray-700 rounded-xl shadow-2xl p-8 w-full max-w-md transform transition-all scale-100 border-t-8 border-pink-500 dark:border-pink-400">
+            <h3 class="text-2xl font-bold text-pink-700 dark:text-pink-400 mb-4 text-center">휴식 시간 설정</h3>
+            <p class="text-gray-600 dark:text-gray-300 mb-6 text-center">집중하느라 수고하셨습니다! 다음 공부를 위해 잠시 휴식을 취하세요.</p>
+
+            <label for="break-duration-input" class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">휴식 시간 (분)</label>
+            <input type="number" id="break-duration-input" value="5" min="1" class="w-full px-4 py-3 border border-gray-300 dark:border-gray-600 dark:bg-gray-800 dark:text-white rounded-lg focus:ring-pink-500 focus:border-pink-500 shadow-sm text-lg" />
+
+            <div class="flex justify-center mt-8 space-x-4">
+                <button id="start-break-btn" class="px-6 py-3 bg-pink-500 text-white font-semibold rounded-xl shadow-md hover:bg-pink-600 transition duration-150 focus:outline-none focus:ring-4 focus:ring-pink-300" onclick="this.blur()">
+                    휴식 타이머 시작
+                </button>
+            </div>
+        </div>
+    </div>
+</body>
+</html>
